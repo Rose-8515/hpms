@@ -1609,6 +1609,8 @@ function renderDrugDB() {
         </div>
         <div style="margin-left:auto;display:flex;gap:8px;align-self:flex-end">
           <button class="btn btn-primary" onclick="showAddNewDrug()">➕ 新增藥品</button>
+          <button class="btn btn-ghost" onclick="document.getElementById('drugdb-import-input').click()">📤 匯入 Excel/CSV</button>
+          <input type="file" id="drugdb-import-input" accept=".xlsx,.xls,.csv" class="hidden" onchange="handleDrugDBImport(this)"/>
           <button class="btn btn-success" onclick="exportDrugDB()">📥 匯出</button>
         </div>
       </div>
@@ -1707,6 +1709,99 @@ async function exportDrugDB() {
   XLSX.writeFile(wb,`藥品資料庫_${new Date().toISOString().slice(0,10)}.xlsx`);
 }
 window.exportDrugDB = exportDrugDB;
+
+// ── 藥品資料庫：批次匯入 Excel/CSV ──
+let _drugImportPending = [];
+function handleDrugDBImport(input) {
+  if (!input.files[0]) return;
+  const file = input.files[0];
+  const reader = new FileReader();
+  reader.onload = e => {
+    try {
+      const bytes = new Uint8Array(e.target.result);
+      const wb = XLSX.read(bytes, { type: 'array' });
+      const rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval: '' });
+      processDrugDBImport(rows);
+    } catch (ex) { alert('檔案讀取失敗：' + ex.message); }
+    finally { input.value = ''; }
+  };
+  reader.readAsArrayBuffer(file);
+}
+window.handleDrugDBImport = handleDrugDBImport;
+
+async function processDrugDBImport(rows) {
+  if (!rows.length) { alert('檔案內沒有資料'); return; }
+  showLoading('讀取檔案並比對雲端資料...');
+  try {
+    const existing = await fsGetAll('drugs');
+    const existingMap = Object.fromEntries(existing.map(d => [d.code, d]));
+    const seen = {};
+    const parsed = [];
+    const skipped = [];
+    const dupInFile = new Set();
+    rows.forEach((r, idx) => {
+      const code = String(r['庫存碼'] ?? r['庫存代碼'] ?? '').trim().toUpperCase();
+      const name = String(r['商品名'] ?? r['藥品名稱'] ?? r['品名'] ?? '').trim();
+      const unit = String(r['計價單位'] ?? r['單位'] ?? '').trim();
+      if (!code && !name) return; // 空白列，略過不計
+      if (!code || !name) { skipped.push(idx + 2); return; }
+      if (seen[code]) dupInFile.add(code);
+      seen[code] = true;
+      const ex = existingMap[code];
+      const isNew = !ex;
+      const changed = !isNew && (ex.name !== name || (ex.unit || '') !== unit);
+      parsed.push({ code, name, unit, isNew, changed });
+    });
+    hideLoading();
+    // 同檔案內重複庫存碼，僅保留最後一筆
+    const dedup = {};
+    parsed.forEach(p => { dedup[p.code] = p; });
+    _drugImportPending = Object.values(dedup);
+    const newCnt = _drugImportPending.filter(p => p.isNew).length;
+    const updCnt = _drugImportPending.filter(p => !p.isNew && p.changed).length;
+    const sameCnt = _drugImportPending.filter(p => !p.isNew && !p.changed).length;
+    showModal(`
+      <div class="modal-title">確認匯入藥品資料</div>
+      <div class="alert alert-info">
+        共讀取 ${rows.length} 列，有效 ${_drugImportPending.length} 筆。將新增 <b>${newCnt}</b> 筆、更新 <b>${updCnt}</b> 筆，${sameCnt} 筆資料相同（略過不寫入）。
+        ${skipped.length ? `<br><span style="color:var(--danger)">⚠ ${skipped.length} 列缺少庫存碼或藥品名稱，已略過（第 ${skipped.slice(0,10).join('、')} 列${skipped.length>10?' 等':''}）</span>` : ''}
+        ${dupInFile.size ? `<br><span style="color:var(--warning)">⚠ 檔案內有重複庫存碼，已保留最後一筆：${[...dupInFile].join('、')}</span>` : ''}
+      </div>
+      <div class="tbl-wrap" style="max-height:280px;overflow:auto">
+        <table><tr><th>庫存碼</th><th>藥品名稱</th><th>單位</th><th>狀態</th></tr>
+        ${_drugImportPending.slice(0,80).map(p=>`<tr>
+          <td><span class="badge-blue">${p.code}</span></td>
+          <td style="font-size:12px">${p.name}</td><td>${p.unit}</td>
+          <td>${p.isNew?'<span class="badge-blue">新增</span>':p.changed?'<span class="badge-orange">更新</span>':'<span class="text-sm" style="color:#999">相同</span>'}</td>
+        </tr>`).join('')}
+        ${_drugImportPending.length>80?`<tr><td colspan="4" style="text-align:center;color:#999">...其餘 ${_drugImportPending.length-80} 筆</td></tr>`:''}
+        </table>
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+        <button class="btn btn-primary" onclick="confirmDrugDBImport()">確認匯入（${newCnt+updCnt} 筆）</button>
+      </div>`);
+  } catch (e) { hideLoading(); alert('比對失敗：' + e.message); }
+}
+
+async function confirmDrugDBImport() {
+  const toWrite = _drugImportPending.filter(p => p.isNew || p.changed);
+  if (!toWrite.length) { closeModalFn(); alert('沒有需要寫入的資料（皆與雲端相同）'); return; }
+  showLoading(`匯入中...（0/${toWrite.length}）`);
+  try {
+    const chunkSize = 450; // Firestore 批次寫入上限 500，留餘裕
+    for (let i = 0; i < toWrite.length; i += chunkSize) {
+      const chunk = toWrite.slice(i, i + chunkSize);
+      await fsBatch(chunk.map(p => ({ type: 'set', col: 'drugs', id: p.code, data: { code: p.code, name: p.name, unit: p.unit } })));
+      showLoading(`匯入中...（${Math.min(i + chunkSize, toWrite.length)}/${toWrite.length}）`);
+    }
+    hideLoading(); closeModalFn();
+    _drugImportPending = [];
+    alert(`✅ 匯入完成，共寫入 ${toWrite.length} 筆藥品資料`);
+    renderDrugDB();
+  } catch (e) { hideLoading(); alert('匯入失敗：' + e.message); }
+}
+window.confirmDrugDBImport = confirmDrugDBImport;
 
 // ══════════════════════════════════════
 // UNITS
