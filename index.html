@@ -638,7 +638,7 @@ async function startAudit() {
       document.getElementById('audit-form').innerHTML = '<div class="alert alert-warn">此單位尚未設定不計價藥品清單。</div>';
       return;
     }
-    udRows.sort((a,b) => a.drugCode.localeCompare(b.drugCode));
+    udRows.sort((a,b) => (dMap[a.drugCode]?.name||a.drugCode).localeCompare(dMap[b.drugCode]?.name||b.drugCode, 'en', {sensitivity:'base'}));
     AS = {
       unit: unitDoc, date: dt,
       items: udRows.map(r => ({
@@ -1520,7 +1520,7 @@ async function loadDrugList() {
   const drugCodes = rows.map(r=>r.drugCode);
   const dDocs = await Promise.all(drugCodes.map(c=>fsGet('drugs',c)));
   const dMap = Object.fromEntries(dDocs.filter(Boolean).map(d=>[d.code,d]));
-  rows.sort((a,b)=>a.drugCode.localeCompare(b.drugCode));
+  rows.sort((a,b) => (dMap[a.drugCode]?.name||a.drugCode).localeCompare(dMap[b.drugCode]?.name||b.drugCode, 'en', {sensitivity:'base'}));
   hideLoading();
   document.getElementById('dl-content').innerHTML=`
   <div class="card">
