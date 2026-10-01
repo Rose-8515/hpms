@@ -28,6 +28,34 @@ const app = initializeApp(firebaseConfig);
 const db = getFirestore(app);
 
 // ══════════════════════════════════════
+// 名冊資料來源（藥劑部班表系統，獨立 Firebase 專案，僅供讀取）
+// 用於「使用者管理」頁的「從名冊同步」功能，取得目前在職人員的員工號／姓名
+// ══════════════════════════════════════
+const rosterConfig = {
+  apiKey: "AIzaSyApEBgpAFaytqPBtPTEXE-fr8o4LdzKzPA",
+  authDomain: "pharmacy-scheduling-e20ad.firebaseapp.com",
+  projectId: "pharmacy-scheduling-e20ad",
+  storageBucket: "pharmacy-scheduling-e20ad.firebasestorage.app",
+  messagingSenderId: "779276168089",
+  appId: "1:779276168089:web:c57dfd4db57beef3804108"
+};
+const rosterApp = initializeApp(rosterConfig, "rosterApp");
+const rosterDb = getFirestore(rosterApp);
+
+async function fetchRosterDirectory() {
+  const ref = doc(rosterDb, 'artifacts', 'pharmacy-system-v1-8', 'public', 'data', 'roster', 'directory');
+  const snap = await getDoc(ref);
+  if (!snap.exists()) return {};
+  const entries = snap.data().entries || {};
+  const out = {};
+  // 名冊內同時含班別代碼（E1/E2/E3）與員工資料，僅取 Y 開頭的員工號
+  Object.keys(entries).forEach(k => {
+    if (/^Y\d+$/i.test(k)) out[k.toUpperCase()] = String(entries[k] || '').trim();
+  });
+  return out;
+}
+
+// ══════════════════════════════════════
 // FIRESTORE HELPERS
 // ══════════════════════════════════════
 async function fsGetAll(col, ...constraints) {
@@ -1925,14 +1953,18 @@ function renderUsers() {
             <button class="btn btn-ghost btn-sm" onclick="document.getElementById('user-search').value='';searchUsers()">清除</button>
           </div>
         </div>
-        <div style="margin-left:auto;align-self:flex-end">
+        <div style="margin-left:auto;align-self:flex-end;display:flex;gap:6px">
+          <button class="btn btn-ghost" onclick="migrateUserIdFormat()">🔧 帳號格式轉換</button>
+          <button class="btn btn-ghost" onclick="syncUsersFromRoster()">🔄 從名冊同步</button>
           <button class="btn btn-primary" onclick="showAddUser()">➕ 新增使用者</button>
         </div>
       </div>
       <div id="users-table-wrap"></div>
       <div class="alert alert-info mt-2">
         <b>角色說明：</b><br>
-        書記：請領比對、查詢 ｜ 藥師：查核、請領比對、查詢 ｜ 管理藥師：＋不計價清單、單位設定 ｜ 系統管理員：所有功能
+        書記：請領比對、查詢 ｜ 藥師：查核、請領比對、查詢 ｜ 管理藥師：＋不計價清單、單位設定 ｜ 系統管理員：所有功能<br>
+        <b>帳號格式轉換：</b>將現有「姓氏字首＋員工號」（如 CY00230）的帳號，一鍵轉為純員工號格式（如 Y00230），姓名、角色、密碼不變。<br>
+        <b>從名冊同步：</b>讀取藥劑部班表系統的在職人員名冊，比對出新進人員、姓名異動與已不在名冊上的帳號，供您勾選後批次處理，登入帳號維持員工號格式（如 Y00000）。
       </div>
     </div>`);
   }
@@ -2037,6 +2069,186 @@ async function deleteUser(uid) {
 window.deleteUser = deleteUser;
 
 // ══════════════════════════════════════
+// 帳號格式轉換：將「姓氏字首＋員工號」（如 CY00230）轉回純員工號（如 Y00230）
+// ══════════════════════════════════════
+let _idMigrationPending = [];
+
+async function migrateUserIdFormat() {
+  showLoading('讀取使用者清單...');
+  try {
+    const users = await fsGetAll('users');
+    hideLoading();
+    const existingIds = new Set(users.map(u => u.id.toUpperCase()));
+    const candidates = [];
+    users.forEach(u => {
+      const m = /^([A-Z])(Y\d{3,})$/i.exec(u.id); // 單一字母字首 + Y + 數字，例如 CY00230
+      if (!m) return;
+      const newId = m[2].toUpperCase();
+      const conflict = existingIds.has(newId);
+      candidates.push({ oldId: u.id, newId, name: u.name, role: u.role, pw: u.pw, conflict });
+    });
+    if (!candidates.length) { alert('沒有偵測到「姓氏字首＋員工號」格式的帳號，不需要轉換。'); return; }
+    _idMigrationPending = candidates;
+    showModal(`
+      <div class="modal-title">帳號格式轉換（移除姓氏字首）</div>
+      <div class="alert alert-info">
+        偵測到 <b>${candidates.length}</b> 個帳號為「姓氏字首＋員工號」格式，將轉換為純員工號格式（如 Y00230）。姓名、角色、密碼保持不變，僅變更登入帳號。
+      </div>
+      <div class="tbl-wrap" style="max-height:320px;overflow:auto">
+        <table><tr><th></th><th>原帳號</th><th>新帳號</th><th>姓名</th><th>角色</th></tr>
+        ${candidates.map((c,i)=>`<tr>
+          <td><input type="checkbox" id="mig-${i}" ${c.conflict?'disabled':'checked'}/></td>
+          <td style="font-family:monospace">${c.oldId}</td>
+          <td style="font-family:monospace">${c.newId}${c.conflict?' <span style="color:var(--danger);font-family:inherit">（新帳號已存在，略過）</span>':''}</td>
+          <td>${c.name}</td><td>${RL[c.role]||c.role}</td>
+        </tr>`).join('')}
+        </table>
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+        <button class="btn btn-primary" onclick="confirmIdMigration()">確認轉換</button>
+      </div>`);
+  } catch (e) { hideLoading(); alert('讀取失敗：' + e.message); }
+}
+window.migrateUserIdFormat = migrateUserIdFormat;
+
+async function confirmIdMigration() {
+  const toMigrate = _idMigrationPending.filter((c, i) => {
+    const cb = document.getElementById(`mig-${i}`);
+    return cb && cb.checked && !c.conflict;
+  });
+  if (!toMigrate.length) { closeModalFn(); return; }
+  showLoading(`轉換中...（0/${toMigrate.length}）`);
+  try {
+    for (let i = 0; i < toMigrate.length; i++) {
+      const c = toMigrate[i];
+      await fsSet('users', c.newId, { id: c.newId, name: c.name, role: c.role, pw: c.pw });
+      await fsDelete('users', c.oldId);
+      showLoading(`轉換中...（${i + 1}/${toMigrate.length}）`);
+    }
+    hideLoading(); closeModalFn();
+    _idMigrationPending = [];
+    alert(`✅ 已完成 ${toMigrate.length} 個帳號轉換`);
+    renderMain(''); renderUsers();
+  } catch (e) { hideLoading(); alert('轉換失敗：' + e.message); }
+}
+window.confirmIdMigration = confirmIdMigration;
+
+// ══════════════════════════════════════
+// 從名冊同步使用者（讀取藥劑部班表系統的在職人員名冊）
+// ══════════════════════════════════════
+let _rosterSyncPending = { added: [], changed: [], missing: [] };
+
+async function syncUsersFromRoster() {
+  showLoading('讀取名冊資料...');
+  try {
+    const [roster, existing] = await Promise.all([fetchRosterDirectory(), fsGetAll('users')]);
+    hideLoading();
+    const rosterIds = Object.keys(roster);
+    if (!rosterIds.length) { alert('名冊資料目前是空的，或暫時無法讀取，請稍後再試。'); return; }
+    const existingMap = Object.fromEntries(existing.map(u => [u.id.toUpperCase(), u]));
+
+    const added = [];
+    const changed = [];
+    rosterIds.forEach(id => {
+      const name = roster[id];
+      const ex = existingMap[id];
+      if (!ex) added.push({ id, name });
+      else if (ex.name !== name) changed.push({ id, oldName: ex.name, newName: name });
+    });
+    const rosterSet = new Set(rosterIds);
+    const missing = existing.filter(u => u.id.toUpperCase() !== 'ADMIN' && !rosterSet.has(u.id.toUpperCase()));
+
+    _rosterSyncPending = { added, changed, missing };
+
+    if (!added.length && !changed.length && !missing.length) {
+      alert('✅ 使用者清單與名冊一致，沒有需要更新的項目。'); return;
+    }
+
+    showModal(`
+      <div class="modal-title">從名冊同步使用者</div>
+      <div class="alert alert-info">
+        名冊共 ${rosterIds.length} 位在職人員。新進 <b>${added.length}</b> 位、姓名異動 <b>${changed.length}</b> 位、已不在名冊上 <b>${missing.length}</b> 位。
+        請勾選要處理的項目後按「確認套用」，登入帳號將維持員工號格式（如 Y00000）。
+      </div>
+      ${added.length ? `
+      <div class="card-title" style="margin-top:10px">🆕 名冊新進人員（新增使用者）</div>
+      <div class="tbl-wrap" style="max-height:220px;overflow:auto">
+        <table><tr><th></th><th>員工號</th><th>姓名</th><th>角色</th></tr>
+        ${added.map((a,i)=>`<tr>
+          <td><input type="checkbox" id="rs-add-${i}" checked/></td>
+          <td style="font-family:monospace">${a.id}</td><td>${a.name}</td>
+          <td><select id="rs-add-role-${i}" style="font-size:12px">
+            <option value="pharmacist" selected>藥師</option>
+            <option value="clerk">書記</option>
+            <option value="rpharma">管理藥師</option>
+            <option value="admin">系統管理員</option>
+          </select></td>
+        </tr>`).join('')}
+        </table>
+      </div>` : ''}
+      ${changed.length ? `
+      <div class="card-title" style="margin-top:10px">✏️ 姓名異動</div>
+      <div class="tbl-wrap" style="max-height:180px;overflow:auto">
+        <table><tr><th></th><th>員工號</th><th>目前姓名</th><th>名冊姓名</th></tr>
+        ${changed.map((c,i)=>`<tr>
+          <td><input type="checkbox" id="rs-chg-${i}" checked/></td>
+          <td style="font-family:monospace">${c.id}</td><td>${c.oldName}</td><td><b>${c.newName}</b></td>
+        </tr>`).join('')}
+        </table>
+      </div>` : ''}
+      ${missing.length ? `
+      <div class="card-title" style="margin-top:10px">⚠️ 名冊上已查無此人（可能已異動／離職）</div>
+      <div class="tbl-wrap" style="max-height:180px;overflow:auto">
+        <table><tr><th></th><th>員工號</th><th>姓名</th><th>角色</th></tr>
+        ${missing.map((m,i)=>`<tr>
+          <td><input type="checkbox" id="rs-del-${i}"/></td>
+          <td style="font-family:monospace">${m.id}</td><td>${m.name}</td><td>${RL[m.role]||m.role}</td>
+        </tr>`).join('')}
+        </table>
+      </div>
+      <div class="text-sm" style="color:#999">勾選＝一併刪除該帳號；未勾選則保留，稍後可在清單中手動處理。</div>` : ''}
+      <div class="modal-actions">
+        <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+        <button class="btn btn-primary" onclick="confirmRosterSync()">確認套用</button>
+      </div>`);
+  } catch (e) { hideLoading(); alert('讀取名冊失敗：' + e.message); }
+}
+window.syncUsersFromRoster = syncUsersFromRoster;
+
+async function confirmRosterSync() {
+  const { added, changed, missing } = _rosterSyncPending;
+  const ops = [];
+  added.forEach((a, i) => {
+    const cb = document.getElementById(`rs-add-${i}`);
+    if (cb && cb.checked) {
+      const role = document.getElementById(`rs-add-role-${i}`).value;
+      ops.push({ type: 'set', col: 'users', id: a.id, data: { id: a.id, name: a.name, pw: a.id, role } });
+    }
+  });
+  changed.forEach((c, i) => {
+    const cb = document.getElementById(`rs-chg-${i}`);
+    if (cb && cb.checked) ops.push({ type: 'set', col: 'users', id: c.id, data: { name: c.newName } });
+  });
+  const toDelete = [];
+  missing.forEach((m, i) => {
+    const cb = document.getElementById(`rs-del-${i}`);
+    if (cb && cb.checked) toDelete.push(m.id);
+  });
+  if (!ops.length && !toDelete.length) { closeModalFn(); return; }
+  showLoading('套用中...');
+  try {
+    if (ops.length) await fsBatch(ops);
+    for (const id of toDelete) await fsDelete('users', id);
+    hideLoading(); closeModalFn();
+    _rosterSyncPending = { added: [], changed: [], missing: [] };
+    alert(`✅ 同步完成：新增 ${ops.filter(o=>o.data.pw).length} 位、更新姓名 ${ops.filter(o=>!o.data.pw).length} 位、刪除 ${toDelete.length} 位`);
+    renderMain(''); renderUsers();
+  } catch (e) { hideLoading(); alert('套用失敗：' + e.message); }
+}
+window.confirmRosterSync = confirmRosterSync;
+
+// ══════════════════════════════════════
 // INIT
 // ══════════════════════════════════════
 (async () => {
@@ -2062,7 +2274,7 @@ window.deleteUser = deleteUser;
   <div class="login-box">
     <h1>🏥 不計價常備藥品管理系統</h1>
 
-    <div class="form-group"><label>員工號</label><input id="login-id" type="text" placeholder="請輸入員工號" onkeydown="if(event.key==='Enter')doLogin()" style="font-size:16px;letter-spacing:2px"/></div>
+    <div class="form-group"><label>員工號</label><input id="login-id" type="text" placeholder="例：Y00000" onkeydown="if(event.key==='Enter')doLogin()" style="font-size:16px;letter-spacing:2px"/></div>
     <div id="login-err" class="login-error"></div>
     <button class="btn btn-primary" onclick="doLogin()">登入</button>
   </div>
