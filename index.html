@@ -670,7 +670,7 @@ async function startAudit() {
       <div class="card-title" style="display:flex;justify-content:space-between;align-items:center;gap:10px">
         <span>📋 ${unitDoc.name} 不計價藥品查核表 &nbsp;<span class="text-sm">${dt}</span></span>
         <span style="display:flex;flex-direction:column;align-items:flex-end;gap:3px">
-          <button class="btn btn-ghost btn-sm" onclick="saveDraftAudit()" style="border-radius:20px">📝 暫存</button>
+          <button class="btn btn-danger" onclick="saveDraftAudit()" style="border-radius:20px;padding:10px 22px;font-size:15px">📝 暫存</button>
           <span id="draft-status" class="text-sm" style="color:#5a7085;font-size:11px"></span>
         </span>
       </div>
