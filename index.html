@@ -1558,9 +1558,10 @@ async function runQuery() {
     <div class="card">
       <div class="card-title">查詢結果（${rows.length} 筆）</div>
       <div class="tbl-wrap"><table>
-        <tr><th>醫療單位</th><th>庫存碼</th><th>藥品名稱</th><th>基本常備量</th><th>單位</th></tr>
-        ${rows.length===0?'<tr><td colspan="5" style="text-align:center;color:#999;padding:20px">查無符合資料</td></tr>'
+        <tr><th>院區</th><th>醫療單位</th><th>庫存碼</th><th>藥品名稱</th><th>基本常備量</th><th>單位</th></tr>
+        ${rows.length===0?'<tr><td colspan="6" style="text-align:center;color:#999;padding:20px">查無符合資料</td></tr>'
           :rows.map(r=>`<tr>
+            <td>${uMap[r.unitCode]?.campus||''}</td>
             <td>${uMap[r.unitCode]?.name||r.unitCode}</td>
             <td><span class="badge-blue">${r.drugCode}</span></td>
             <td style="font-size:12px">${dMap[r.drugCode]?.name||r.drugCode}</td>
@@ -1579,8 +1580,8 @@ function exportQuery() {
   const {rows,dMap,uMap}=data;
   const wb=XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet([
-    ['醫療單位','庫存碼','藥品名稱','基本常備量','單位'],
-    ...rows.map(r=>[uMap[r.unitCode]?.name||r.unitCode,r.drugCode,dMap[r.drugCode]?.name||r.drugCode,r.baseQty,dMap[r.drugCode]?.unit||''])
+    ['院區','醫療單位','庫存碼','藥品名稱','基本常備量','單位'],
+    ...rows.map(r=>[uMap[r.unitCode]?.campus||'',uMap[r.unitCode]?.name||r.unitCode,r.drugCode,dMap[r.drugCode]?.name||r.drugCode,r.baseQty,dMap[r.drugCode]?.unit||''])
   ]),'藥品查詢');
   XLSX.writeFile(wb,`不計價清單_${new Date().toISOString().slice(0,10)}.xlsx`);
 }
