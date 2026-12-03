@@ -667,7 +667,13 @@ async function startAudit() {
     };
     document.getElementById('audit-form').innerHTML = `
     <div class="card">
-      <div class="card-title">📋 ${unitDoc.name} 不計價藥品查核表 &nbsp;<span class="text-sm">${dt}</span></div>
+      <div class="card-title" style="display:flex;justify-content:space-between;align-items:center;gap:10px">
+        <span>📋 ${unitDoc.name} 不計價藥品查核表 &nbsp;<span class="text-sm">${dt}</span></span>
+        <span style="display:flex;flex-direction:column;align-items:flex-end;gap:3px">
+          <button class="btn btn-ghost btn-sm" onclick="saveDraftAudit()" style="border-radius:20px">📝 暫存</button>
+          <span id="draft-status" class="text-sm" style="color:#5a7085;font-size:11px"></span>
+        </span>
+      </div>
       <div class="alert alert-info">說明：請確認效期及定位，若目前無庫存請選 NA，實際量大於基本常備量請備註原因</div>
       <div class="tbl-wrap"><table>
         <tr><th>項次</th><th>藥品名稱及規格</th><th>基本常備量</th><th>實際庫存量</th><th>效期管理 ✓/NA</th><th>定位管理 ✓/NA</th><th>備註</th></tr>
@@ -708,6 +714,9 @@ async function startAudit() {
             </div>
           </div>
           <div style="font-size:11px;color:#27ae60;margin-top:6px">✅ 已記錄登入藥師資訊</div>
+          <div style="margin-top:20px">
+            <button class="btn btn-primary" onclick="exportAuditPDF()">📄 匯出 PDF</button>
+          </div>
         </div>
         <div>
           <div class="card-title" style="font-size:14px">單位負責人簽章</div>
@@ -723,18 +732,18 @@ async function startAudit() {
             <span id="unit-head-id-status" style="font-size:11px;margin-top:4px;display:block;color:#5a7085"></span>
           </div>
           <canvas id="sig-unit" width="300" height="100" style="border:1px solid #ccc;border-radius:4px;cursor:crosshair;display:block"></canvas>
-          <div style="margin-top:6px;display:flex;gap:8px;align-items:center">
-            <button class="btn btn-ghost btn-sm" onclick="clearSig('unit')">清除簽名</button>
-            <span class="text-sm" id="sig-unit-status">未簽名</span>
+          <div style="margin-top:6px;display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap">
+            <div style="display:flex;gap:8px;align-items:center">
+              <button class="btn btn-ghost btn-sm" onclick="clearSig('unit')">清除簽名</button>
+              <span class="text-sm" id="sig-unit-status">未簽名</span>
+            </div>
+            <button class="btn btn-success" onclick="saveAudit()">💾 儲存查核記錄</button>
           </div>
         </div>
       </div>
-      <div style="display:flex;gap:10px;margin-top:16px">
-        <button class="btn btn-success" onclick="saveAudit()">💾 儲存查核記錄</button>
-        <button class="btn btn-primary" onclick="exportAuditPDF()">📄 匯出 PDF</button>
-      </div>
     </div>`;
     initSig('unit');
+    checkForDraft(uc, dt);
   } catch(e) { hideLoading(); alert('載入失敗：'+e.message); }
 }
 window.startAudit = startAudit;
@@ -866,10 +875,84 @@ async function saveAudit() {
       unitHeadId: unitHeadId||'', unitSig: SP['unit']||null,
       complete: true, createdAt: Date.now()
     });
+    clearDraftAudit(AS.unit.code, AS.date);
     hideLoading(); _dbData = null; alert('✅ 查核記錄已儲存至雲端！');
   } catch(e) { hideLoading(); alert('儲存失敗：'+e.message); }
 }
 window.saveAudit = saveAudit;
+
+// ══════════════════════════════════════
+// 查核暫存（存於本機瀏覽器，尚未送出雲端前可隨時存檔/還原，避免中途離開遺失資料）
+// ══════════════════════════════════════
+function draftKey(unitCode, date) { return `hpms_audit_draft_${unitCode}_${date}`; }
+
+function saveDraftAudit() {
+  try {
+    // 先把畫面上輸入中的值同步回 AS
+    AS.items.forEach((item,i) => { const t=document.getElementById('note-'+i); if(t) item.note=t.value.trim(); });
+    const draft = {
+      unit: AS.unit, date: AS.date, items: AS.items,
+      unitHeadDigits: document.getElementById('unit-head-id-digits')?.value || '',
+      sig: SP['unit'] || null,
+      savedAt: Date.now()
+    };
+    localStorage.setItem(draftKey(AS.unit.code, AS.date), JSON.stringify(draft));
+    const s = document.getElementById('draft-status');
+    if (s) s.textContent = `✅ 已暫存（${new Date(draft.savedAt).toLocaleTimeString('zh-TW')}）`;
+  } catch (e) { alert('暫存失敗：' + e.message); }
+}
+window.saveDraftAudit = saveDraftAudit;
+
+function clearDraftAudit(unitCode, date) {
+  localStorage.removeItem(draftKey(unitCode, date));
+}
+
+function checkForDraft(unitCode, date) {
+  let draft = null;
+  try { draft = JSON.parse(localStorage.getItem(draftKey(unitCode, date)) || 'null'); } catch { draft = null; }
+  if (!draft) return;
+  const t = new Date(draft.savedAt).toLocaleString('zh-TW');
+  if (confirm(`偵測到此單位／日期有尚未送出的暫存資料（暫存時間：${t}），是否要還原？\n\n選「取消」則維持空白表單，暫存資料仍會保留。`)) {
+    restoreDraftIntoForm(draft);
+  }
+}
+
+function restoreDraftIntoForm(draft) {
+  const byCode = Object.fromEntries((draft.items || []).map(it => [it.code, it]));
+  AS.items.forEach((item, i) => {
+    const saved = byCode[item.code];
+    if (!saved) return;
+    item.actual = saved.actual; item.expOk = saved.expOk; item.locOk = saved.locOk;
+    item.note = saved.note || ''; item.loc = saved.loc || '';
+    const btn = document.getElementById('actual-'+i);
+    if (btn) btn.innerHTML = `${item.actual}${locSuffix(item)}`;
+    const noteEl = document.getElementById('note-'+i);
+    if (noteEl) noteEl.value = item.note;
+    const row = noteEl ? noteEl.closest('tr') : null;
+    if (row) {
+      const selects = row.querySelectorAll('select');
+      if (selects[0]) selects[0].value = item.expOk ? 'ok' : 'na';
+      if (selects[1]) selects[1].value = item.locOk ? 'ok' : 'na';
+    }
+    checkExcess(i);
+  });
+  if (draft.unitHeadDigits) {
+    const digitsEl = document.getElementById('unit-head-id-digits');
+    if (digitsEl) { digitsEl.value = draft.unitHeadDigits; validateUnitHeadId(digitsEl); }
+  }
+  if (draft.sig) {
+    const c = document.getElementById('sig-unit');
+    if (c) {
+      const img = new Image();
+      img.onload = () => { c.getContext('2d').drawImage(img, 0, 0); };
+      img.src = draft.sig;
+      SP['unit'] = draft.sig;
+      const st = document.getElementById('sig-unit-status'); if (st) st.textContent = '已簽名';
+    }
+  }
+  const s = document.getElementById('draft-status');
+  if (s) s.textContent = `↩️ 已還原暫存（${new Date(draft.savedAt).toLocaleTimeString('zh-TW')}）`;
+}
 
 function exportAuditPDF() {
   const win = window.open('','_blank');
